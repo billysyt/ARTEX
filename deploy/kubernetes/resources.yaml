@@ -1,0 +1,481 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: artex-runner
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: artex-worker
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: artex-runner
+rules:
+  - apiGroups: [""]
+    resources: [pods, services]
+    verbs: [get, list, create, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [get, create]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: artex-runner
+subjects:
+  - kind: ServiceAccount
+    name: artex-runner
+roleRef:
+  kind: Role
+  name: artex-runner
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: artex
+spec:
+  hard:
+    pods: "30"
+    requests.cpu: "8"
+    requests.memory: 8Gi
+    limits.cpu: "40"
+    limits.memory: 40Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: artex-containers
+spec:
+  limits:
+    - type: Container
+      max:
+        cpu: "2"
+        memory: 2Gi
+      default:
+        cpu: 500m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: task-default-deny
+spec:
+  podSelector:
+    matchLabels:
+      artex.managed_by: artex-runner
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: image-cache-default-deny
+spec:
+  podSelector:
+    matchLabels:
+      app: artex-image-cache
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runner-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: artex-runner
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: artex
+      ports:
+        - protocol: TCP
+          port: 8789
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: artex-postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: artex
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: artex-data
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path-retain
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: artex-keys
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path-retain
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: artex-postgres
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path-retain
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: artex-postgres
+spec:
+  selector:
+    app: artex-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: artex-postgres
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: artex-postgres
+  template:
+    metadata:
+      labels:
+        app: artex-postgres
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: billy-k3s
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+          env:
+            - name: POSTGRES_USER
+              value: artex
+            - name: POSTGRES_DB
+              value: artex
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: artex-secrets
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: scram-sha-256
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [sh, -c, "pg_isready -U artex -d artex"]
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: postgres
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: postgres
+          persistentVolumeClaim:
+            claimName: artex-postgres
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: artex-runner
+spec:
+  selector:
+    app: artex-runner
+  ports:
+    - port: 8789
+      targetPort: 8789
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: artex-image-cache
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: artex-image-cache
+  template:
+    metadata:
+      labels:
+        app: artex-image-cache
+    spec:
+      serviceAccountName: artex-worker
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: billy-k3s
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker-image
+          image: localhost/artex-worker:b84e6695
+          imagePullPolicy: Never
+          command: [sleep, infinity]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+        - name: proxy-image
+          image: localhost/artex-egress-proxy:b84e6695
+          imagePullPolicy: Never
+          command: [sleep, infinity]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: artex-runner
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: artex-runner
+  template:
+    metadata:
+      labels:
+        app: artex-runner
+    spec:
+      serviceAccountName: artex-runner
+      nodeSelector:
+        kubernetes.io/hostname: billy-k3s
+      containers:
+        - name: runner
+          image: localhost/artex-runner:b84e6695
+          imagePullPolicy: Never
+          env:
+            - name: ARTEX_RUNNER_BACKEND
+              value: kubernetes
+            - name: ARTEX_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: artex-secrets
+                  key: ARTEX_RUNNER_TOKEN
+            - name: ARTEX_WORKER_IMAGE
+              value: localhost/artex-worker:b84e6695
+            - name: ARTEX_EGRESS_PROXY_IMAGE
+              value: localhost/artex-egress-proxy:b84e6695
+            - name: ARTEX_KUBE_DATA_CLAIM
+              value: artex-data
+            - name: ARTEX_KUBE_IMAGE_PULL_POLICY
+              value: Never
+            - name: ARTEX_KUBE_SERVICE_ACCOUNT
+              value: artex-worker
+            - name: ARTEX_KUBE_PIN_NODE
+              value: billy-k3s
+            - name: ARTEX_KUBE_CLUSTER_CIDRS
+              value: 10.42.0.0/16,10.43.0.0/16,192.168.0.0/16
+          ports:
+            - containerPort: 8789
+          readinessProbe:
+            exec:
+              command: [sh, -c, 'curl -fsS -H "Authorization: Bearer $ARTEX_RUNNER_TOKEN" http://127.0.0.1:8789/v1/health >/dev/null']
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: [sh, -c, 'curl -fsS -H "Authorization: Bearer $ARTEX_RUNNER_TOKEN" http://127.0.0.1:8789/v1/health >/dev/null']
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /app/data/tasks
+              subPath: tasks
+            - name: data
+              mountPath: /app/data/egress-audit
+              subPath: egress-audit
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: artex-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: artex
+spec:
+  selector:
+    app: artex
+  ports:
+    - port: 8787
+      targetPort: 8787
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: artex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: artex
+  template:
+    metadata:
+      labels:
+        app: artex
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: billy-k3s
+      initContainers:
+        - name: secure-data
+          image: localhost/artex:b84e6695
+          imagePullPolicy: Never
+          command:
+            - sh
+            - -ec
+            - mkdir -p /app/data/tasks /app/data/egress-audit && chown root:root /app/data /app/data/tasks /app/data/egress-audit && chmod 0755 /app/data /app/data/tasks /app/data/egress-audit
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+      containers:
+        - name: artex
+          image: localhost/artex:b84e6695
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+          env:
+            - name: ARTEX_PG_HOST
+              value: artex-postgres
+            - name: ARTEX_PG_PORT
+              value: "5432"
+            - name: ARTEX_PG_USER
+              value: artex
+            - name: ARTEX_PG_DBNAME
+              value: artex
+            - name: ARTEX_PG_SSLMODE
+              value: disable
+            - name: ARTEX_PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: artex-secrets
+                  key: POSTGRES_PASSWORD
+            - name: ARTEX_JWT_KEY_DIR
+              value: /app/keys
+            - name: ARTEX_SANDBOX
+              value: required
+            - name: ARTEX_RUNNER_URL
+              value: http://artex-runner:8789
+            - name: ARTEX_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: artex-secrets
+                  key: ARTEX_RUNNER_TOKEN
+          ports:
+            - containerPort: 8787
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 8787
+            failureThreshold: 36
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 8787
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: keys
+              mountPath: /app/keys
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: artex-data
+        - name: keys
+          persistentVolumeClaim:
+            claimName: artex-keys
